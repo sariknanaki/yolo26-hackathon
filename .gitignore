@@ -1,0 +1,21 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/
+frontend/dist/
+backend/data/
+*.log
+.env
+!.env.example
+
+# YOLO26 MLX clone + downloaded weights (see scripts/setup.sh)
+yolo-mlx/
+
+# Internal / non-submission markdown (local only)
+AGENT.md
+DEMO_SCRIPT.md
+ENGINEERING_REPORT.md
+SOCIAL_POST.md
+SUBMISSION_CHECKLIST.md
