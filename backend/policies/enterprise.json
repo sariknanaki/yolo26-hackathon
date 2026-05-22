@@ -1,0 +1,73 @@
+{
+  "pack_id": "enterprise",
+  "name": "Enterprise Mode — Workplace & Safety Policies",
+  "display_name": "Warehouse Safety",
+  "rules": [
+    {
+      "id": "workstation-liquid-hazard",
+      "decision": "DENY",
+      "message": "Liquid hazard near workstation.",
+      "cooldown_seconds": 8,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "mode": "enterprise",
+      "condition": {
+        "type": "liquid_near_laptop",
+        "require_near": true,
+        "max_center_distance": 0.7
+      }
+    },
+    {
+      "id": "restricted-zone-object",
+      "decision": "DENY",
+      "message": "Restricted-zone object detected.",
+      "cooldown_seconds": 10,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "mode": "enterprise",
+      "condition": {
+        "type": "overlap_zone",
+        "classes": ["backpack", "bottle", "cup", "cell phone"]
+      }
+    },
+    {
+      "id": "ppe-style-safety",
+      "decision": "WARN",
+      "message": "PPE-style safety violation (simulated): person interacting with restricted object.",
+      "cooldown_seconds": 10,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "mode": "enterprise",
+      "condition": { "type": "ppe_style_proxy" }
+    },
+    {
+      "id": "inventory-mismatch",
+      "decision": "WARN",
+      "message": "Inventory mismatch: expected object missing.",
+      "cooldown_seconds": 12,
+      "stable_seconds": 0,
+      "clear_seconds": 0,
+      "emit_resolved": true,
+      "mode": "enterprise",
+      "condition": {
+        "type": "inventory_mismatch",
+        "expected": ["laptop"],
+        "seconds": 6
+      }
+    },
+    {
+      "id": "after-hours-presence",
+      "decision": "APPROVAL_REQUIRED",
+      "message": "After-hours presence requires approval.",
+      "cooldown_seconds": 10,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "mode": "enterprise",
+      "condition": { "type": "after_hours_person" }
+    }
+  ]
+}

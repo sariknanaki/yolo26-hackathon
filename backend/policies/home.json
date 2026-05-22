@@ -1,0 +1,66 @@
+{
+  "pack_id": "home",
+  "name": "Home Mode — Founder Desk Policies",
+  "display_name": "Founder Desk",
+  "rules": [
+    {
+      "id": "liquid-near-laptop",
+      "decision": "WARN",
+      "message": "Liquid detected near laptop. Founder liquidation risk increased.",
+      "cooldown_seconds": 8,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "condition": {
+        "type": "liquid_near_laptop",
+        "require_near": true,
+        "max_center_distance": 0.7
+      }
+    },
+    {
+      "id": "phone-during-focus",
+      "decision": "APPROVAL_REQUIRED",
+      "message": "Phone detected during focus session.",
+      "cooldown_seconds": 10,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "condition": { "type": "any_detected", "classes": ["cell phone"] }
+    },
+    {
+      "id": "banana-in-production",
+      "decision": "DENY",
+      "message": "Banana entered production environment.",
+      "cooldown_seconds": 10,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "emit_resolved": true,
+      "condition": { "type": "any_detected", "classes": ["banana"] }
+    },
+    {
+      "id": "dog-morale",
+      "decision": "WARN",
+      "message": "Dog detected. Morale runway extended.",
+      "cooldown_seconds": 12,
+      "stable_seconds": 1.0,
+      "clear_seconds": 1.0,
+      "min_active_seconds": 1.0,
+      "emit_resolved": false,
+      "condition": { "type": "any_detected", "classes": ["dog"] }
+    },
+    {
+      "id": "laptop-missing",
+      "decision": "WARN",
+      "message": "Workstation missing. Founder may be fundraising.",
+      "cooldown_seconds": 12,
+      "stable_seconds": 0,
+      "clear_seconds": 0,
+      "emit_resolved": true,
+      "condition": {
+        "type": "disappeared_for_seconds",
+        "classes": ["laptop"],
+        "seconds": 6
+      }
+    }
+  ]
+}
