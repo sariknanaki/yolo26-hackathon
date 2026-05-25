@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from event_store import EventStore
 from hand_runtime import HandRuntime
@@ -197,6 +198,108 @@ async def clear_events():
     return {"cleared": True}
 
 
+class SelectDetectionIn(BaseModel):
+    class_name: str
+    id: str | None = None
+
+
+def _apply_select_detection(class_name: str) -> dict:
+    """Advance Reality Passphrase; returns JSON body for client (with ``type``)."""
+    logger.info(
+        "select_detection class=%r -> buffer_before=%s",
+        class_name,
+        state.unlock.buffer,
+    )
+    unlock_ev = state.unlock.confirm_selection(class_name)
+    logger.info(
+        "select_detection result class=%r unlock=%s buffer_after=%s progress=%d",
+        class_name,
+        bool(unlock_ev),
+        state.unlock.buffer,
+        state.unlock.progress(),
+    )
+    if unlock_ev:
+        state.enterprise_unlocked = True
+        state.mode = "enterprise"
+        state.restricted_zone = restricted_zone_for_enterprise()
+        state.policy.reset_state()
+        pack_label = state.policy.pack_display_name("enterprise.json")
+        ev = _emit_event(
+            "enterprise-unlock",
+            "UNLOCKED",
+            unlock_ev["message"],
+            [],
+            state.runtime.frame_id if state.runtime else 0,
+            extra={
+                "sequence": unlock_ev["sequence"],
+                "reason": unlock_ev["reason"],
+                "event_type": "unlock",
+            },
+        )
+        _update_current_decision([])
+        return {
+            "type": "unlocked",
+            **unlock_ev,
+            "event": ev,
+            "flash_title": "ENTERPRISE MODE UNLOCKED",
+            "flash_subtitle": f"Policy Pack: {pack_label}",
+            **state.to_dict(),
+        }
+    return {"type": "selection", **state.to_dict()}
+
+
+@app.post("/api/select-detection")
+async def api_select_detection(body: SelectDetectionIn):
+    """HTTP unlock — not blocked by YOLO inference on the WebSocket loop."""
+    return _apply_select_detection(body.class_name)
+
+
+async def _handle_client_message(ws: WebSocket, msg: dict) -> None:
+    mtype = msg.get("type")
+    payload = msg.get("payload", {})
+    logger.info(
+        "WS recv type=%r payload_keys=%s",
+        mtype,
+        list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__,
+    )
+
+    if mtype == "select_detection":
+        class_name = payload.get("class_name", "")
+        data = _apply_select_detection(class_name)
+        await ws.send_json(data)
+
+    elif mtype == "set_restricted_zone":
+        state.restricted_zone = payload
+        await ws.send_json({"type": "zone_updated", **state.to_dict()})
+
+    elif mtype == "toggle_after_hours":
+        state.after_hours = not state.after_hours
+        await ws.send_json({"type": "after_hours", **state.to_dict()})
+
+    elif mtype == "reset_demo":
+        state.reset_demo()
+        await ws.send_json({"type": "reset", **state.to_dict()})
+
+    elif mtype == "set_mode":
+        target = payload.get("mode", "home")
+        if target == "enterprise" and state.enterprise_unlocked:
+            state.mode = "enterprise"
+        elif target == "home":
+            state.mode = "home"
+        await ws.send_json({"type": "mode_changed", **state.to_dict()})
+
+    elif mtype == "clear_events":
+        state.events.clear()
+        await ws.send_json({"type": "events_cleared", **state.to_dict()})
+
+    elif mtype == "load_replay":
+        name = payload.get("file", "replay_home.json")
+        path = ROOT.parent / "demo" / name
+        if path.exists():
+            state.runtime.set_replay_file(path)
+        await ws.send_json({"type": "replay_loaded", **state.to_dict()})
+
+
 async def _process_frame(ws: WebSocket, frame_data: dict) -> None:
     detections = frame_data["detections"]
     frame_id = frame_data["frame_id"]
@@ -242,11 +345,35 @@ async def websocket_endpoint(ws: WebSocket):
 
     await ws.send_json({"type": "connected", **state.to_dict()})
 
-    loop_task = None
     running = True
+    msg_queue: asyncio.Queue = asyncio.Queue()
 
-    async def vision_loop():
+    async def reader() -> None:
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError as e:
+                    logger.warning("WS bad json: %s :: %r", e, raw[:200])
+                    continue
+                await msg_queue.put(msg)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await msg_queue.put(None)
+
+    async def vision_loop() -> None:
         while running:
+            while True:
+                try:
+                    msg = msg_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if msg is None:
+                    return
+                await _handle_client_message(ws, msg)
+
             try:
                 frame_data = await asyncio.to_thread(state.runtime.read_frame)
                 await _process_frame(ws, frame_data)
@@ -255,106 +382,17 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "error", "message": str(e)})
             await asyncio.sleep(0.08)
 
+    reader_task = asyncio.create_task(reader())
     loop_task = asyncio.create_task(vision_loop())
 
     try:
-        while True:
-            raw = await ws.receive_text()
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError as e:
-                logger.warning("WS bad json: %s :: %r", e, raw[:200])
-                continue
-            mtype = msg.get("type")
-            payload = msg.get("payload", {})
-            logger.info("WS recv type=%r payload_keys=%s", mtype, list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__)
-
-            if mtype == "select_detection":
-                class_name = payload.get("class_name", "")
-                logger.info(
-                    "select_detection class=%r -> buffer_before=%s",
-                    class_name,
-                    state.unlock.buffer,
-                )
-                unlock_ev = state.unlock.confirm_selection(class_name)
-                logger.info(
-                    "select_detection result class=%r unlock=%s buffer_after=%s progress=%d",
-                    class_name,
-                    bool(unlock_ev),
-                    state.unlock.buffer,
-                    state.unlock.progress(),
-                )
-                if unlock_ev:
-                    state.enterprise_unlocked = True
-                    state.mode = "enterprise"
-                    state.restricted_zone = restricted_zone_for_enterprise()
-                    state.policy.reset_state()
-                    pack_label = state.policy.pack_display_name("enterprise.json")
-                    ev = _emit_event(
-                        "enterprise-unlock",
-                        "UNLOCKED",
-                        unlock_ev["message"],
-                        [],
-                        state.runtime.frame_id if state.runtime else 0,
-                        extra={
-                            "sequence": unlock_ev["sequence"],
-                            "reason": unlock_ev["reason"],
-                            "event_type": "unlock",
-                        },
-                    )
-                    _update_current_decision([])
-                    await ws.send_json(
-                        {
-                            "type": "unlocked",
-                            **unlock_ev,
-                            "event": ev,
-                            "flash_title": "ENTERPRISE MODE UNLOCKED",
-                            "flash_subtitle": f"Policy Pack: {pack_label}",
-                            **state.to_dict(),
-                        }
-                    )
-                else:
-                    await ws.send_json({"type": "selection", **state.to_dict()})
-
-            elif mtype == "set_restricted_zone":
-                state.restricted_zone = payload
-                await ws.send_json({"type": "zone_updated", **state.to_dict()})
-
-            elif mtype == "toggle_after_hours":
-                state.after_hours = not state.after_hours
-                await ws.send_json({"type": "after_hours", **state.to_dict()})
-
-            elif mtype == "reset_demo":
-                state.reset_demo()
-                await ws.send_json({"type": "reset", **state.to_dict()})
-
-            elif mtype == "set_mode":
-                target = payload.get("mode", "home")
-                if target == "enterprise" and state.enterprise_unlocked:
-                    state.mode = "enterprise"
-                elif target == "home":
-                    state.mode = "home"
-                await ws.send_json({"type": "mode_changed", **state.to_dict()})
-
-            elif mtype == "clear_events":
-                state.events.clear()
-                await ws.send_json({"type": "events_cleared", **state.to_dict()})
-
-            elif mtype == "load_replay":
-                name = payload.get("file", "replay_home.json")
-                path = ROOT.parent / "demo" / name
-                if path.exists():
-                    state.runtime.set_replay_file(path)
-                await ws.send_json({"type": "replay_loaded", **state.to_dict()})
-
+        await reader_task
     except WebSocketDisconnect:
-        running = False
-        if loop_task:
-            loop_task.cancel()
+        pass
     finally:
         running = False
-        if loop_task:
-            loop_task.cancel()
+        reader_task.cancel()
+        loop_task.cancel()
 
 
 if __name__ == "__main__":

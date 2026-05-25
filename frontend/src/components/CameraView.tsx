@@ -22,7 +22,7 @@ interface Props {
   handTrackingAvailable?: boolean;
   connected?: boolean;
   presentation?: boolean;
-  onSelectDetection: (d: Detection) => void;
+  onSelectDetection: (d: Detection) => boolean;
 }
 
 export default function CameraView({
@@ -55,6 +55,7 @@ export default function CameraView({
     fingertip: fingertip ?? null,
     detections,
     expectedClass,
+    unlockProgress,
     enabled: showPassphrase && handTrackingAvailable && connected,
     onConfirm: (det) => onSelectDetection(det),
   });

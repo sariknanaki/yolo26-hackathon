@@ -6,9 +6,11 @@ import EventTimeline from "./components/EventTimeline";
 import ModeBadge from "./components/ModeBadge";
 import PolicyPanel from "./components/PolicyPanel";
 import ReceiptPanel from "./components/ReceiptPanel";
+import { normalizeUnlockClass } from "./hooks/useFingertipDwell";
 import type { AppState, Detection, Fingertip, PolicyEvent } from "./types";
 
 const WS_URL = import.meta.env.VITE_WS_URL || "ws://127.0.0.1:8000/ws";
+const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 type ConnStatus = "connecting" | "connected" | "error" | "closed";
 
@@ -77,6 +79,62 @@ export default function App() {
     });
   };
 
+  const applyUnlockPayload = useCallback(
+    (data: Record<string, unknown>) => {
+      if (data.type === "unlocked") {
+        setFlashTitle(
+          (data.flash_title as string) || "ENTERPRISE MODE UNLOCKED"
+        );
+        setFlashSubtitle(
+          (data.flash_subtitle as string) || "Policy Profile: Warehouse Safety"
+        );
+        setFlashUnlock(true);
+        setTimeout(() => setFlashUnlock(false), 4200);
+        setState((prev) => ({ ...prev, ...data }));
+        if (data.event) {
+          mergeNewEvents([data.event as PolicyEvent]);
+        }
+        return;
+      }
+      if (data.type === "selection") {
+        setState((prev) => {
+          const serverProgress =
+            typeof data.unlock_progress === "number"
+              ? data.unlock_progress
+              : prev.unlock_progress;
+          const progress = Math.max(prev.unlock_progress, serverProgress);
+          const trustServer = serverProgress >= prev.unlock_progress;
+          return {
+            ...prev,
+            unlock_progress: progress,
+            unlock_buffer: trustServer
+              ? ((data.unlock_buffer as string[]) ?? prev.unlock_buffer)
+              : prev.unlock_buffer,
+            unlock_sequence:
+              (data.unlock_sequence as string[]) ?? prev.unlock_sequence,
+            enterprise_unlocked:
+              (data.enterprise_unlocked as boolean) ?? prev.enterprise_unlocked,
+            mode: (data.mode as string) ?? prev.mode,
+          };
+        });
+      }
+    },
+    []
+  );
+
+  const advanceUnlockOptimistic = useCallback((canonical: string) => {
+    setState((prev) => {
+      if (prev.enterprise_unlocked || prev.mode !== "home") return prev;
+      const expected = prev.unlock_sequence[prev.unlock_progress];
+      if (!expected || canonical !== expected) return prev;
+      return {
+        ...prev,
+        unlock_progress: prev.unlock_progress + 1,
+        unlock_buffer: [...prev.unlock_buffer, expected],
+      };
+    });
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -114,25 +172,39 @@ export default function App() {
         }
 
         if (data.type === "frame") {
+          // Vision frames must not overwrite unlock sequence state (high rate + ordering).
           setState((prev) => ({
             ...prev,
-            ...data,
             detections: data.detections || [],
+            image_b64: data.image_b64 ?? prev.image_b64,
+            frame_id: data.frame_id ?? prev.frame_id,
+            demo_replay: data.demo_replay ?? prev.demo_replay,
+            model_variant: data.model_variant ?? prev.model_variant,
+            fingertip: data.fingertip ?? prev.fingertip,
+            hand_tracking_available:
+              data.hand_tracking_available ?? prev.hand_tracking_available,
+            active_violations: data.active_violations ?? prev.active_violations,
+            current_decision: data.current_decision ?? prev.current_decision,
+            current_message: data.current_message ?? prev.current_message,
+            active_policy_pack: data.active_policy_pack ?? prev.active_policy_pack,
           }));
           if (data.new_events?.length) {
             mergeNewEvents(data.new_events as PolicyEvent[]);
           }
-        } else if (data.type === "unlocked") {
-          setFlashTitle(data.flash_title || "ENTERPRISE MODE UNLOCKED");
-          setFlashSubtitle(
-            data.flash_subtitle || "Policy Profile: Warehouse Safety"
-          );
-          setFlashUnlock(true);
-          setTimeout(() => setFlashUnlock(false), 4200);
+        } else if (data.type === "selection" || data.type === "unlocked") {
+          applyUnlockPayload(data);
+        } else if (data.type === "connected") {
+          setState((prev) => ({
+            ...prev,
+            unlock_sequence:
+              data.unlock_sequence ?? prev.unlock_sequence,
+            demo_replay: data.demo_replay ?? prev.demo_replay,
+            model_variant: data.model_variant ?? prev.model_variant,
+            hand_tracking_available:
+              data.hand_tracking_available ?? prev.hand_tracking_available,
+          }));
+        } else if (data.type === "reset") {
           setState((prev) => ({ ...prev, ...data }));
-          if (data.event) {
-            mergeNewEvents([data.event as PolicyEvent]);
-          }
         } else {
           setState((prev) => ({ ...prev, ...data }));
           if (data.new_events?.length) {
@@ -151,16 +223,28 @@ export default function App() {
     };
   }, []);
 
-  const onSelectDetection = (d: Detection) => {
-    const ok = send("select_detection", {
-      class_name: d.class_name,
-      id: d.id,
-    });
-    console.log(
-      ok ? "[unlock] sent" : "[unlock] DROPPED (ws not open)",
-      d.class_name,
-      d.id
-    );
+  const onSelectDetection = (d: Detection): boolean => {
+    const canonical = normalizeUnlockClass(d.class_name);
+    advanceUnlockOptimistic(canonical);
+
+    void fetch(`${API_URL}/api/select-detection`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ class_name: canonical, id: d.id }),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          console.warn("[unlock] HTTP failed", res.status);
+          return;
+        }
+        const data = (await res.json()) as Record<string, unknown>;
+        console.log("[unlock] HTTP ok", data.type, data.unlock_progress);
+        applyUnlockPayload(data);
+      })
+      .catch((err) => console.warn("[unlock] HTTP error", err));
+
+    send("select_detection", { class_name: canonical, id: d.id });
+    return true;
   };
 
   const togglePresentation = () => setPresentation((v) => !v);

@@ -5,6 +5,8 @@ from __future__ import annotations
 UNLOCK_SEQUENCE = ["cup", "tv", "dog"]
 
 CLASS_ALIASES: dict[str, str] = {
+    "mug": "cup",
+    "coffee cup": "cup",
     "monitor": "tv",
     "tvmonitor": "tv",
     "tv monitor": "tv",

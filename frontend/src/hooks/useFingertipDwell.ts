@@ -2,10 +2,28 @@ import { useEffect, useRef, useState } from "react";
 import type { Detection, Fingertip } from "../types";
 
 export const DWELL_MS_DEFAULT = 600;
-export const RETRIGGER_LOCKOUT_MS = 1800;
-/** How long a missing/flickering detection of the expected class is forgiven
- *  before we reset accumulated dwell. Tuned for ~12fps backend frames. */
-export const DETECTION_GRACE_MS = 350;
+/** Forgiving window when YOLO drops the expected class for a frame (~12fps). */
+export const DETECTION_GRACE_MS = 700;
+/** Fire before 100% so a single missed frame at the end does not block confirm. */
+export const CONFIRM_PROGRESS = 0.88;
+const PENDING_ACK_MS = 1500;
+
+export const UNLOCK_ALIASES: Record<string, string> = {
+  mug: "cup",
+  "coffee cup": "cup",
+  "wine glass": "cup",
+  monitor: "tv",
+  tvmonitor: "tv",
+  "tv monitor": "tv",
+  television: "tv",
+  screen: "tv",
+  puppy: "dog",
+};
+
+export function normalizeUnlockClass(name: string): string {
+  const n = name.trim().toLowerCase();
+  return UNLOCK_ALIASES[n] ?? n;
+}
 
 export type DwellStatus =
   | "idle"
@@ -33,20 +51,46 @@ const INITIAL: DwellState = {
 
 export function pointInBox(
   p: { x: number; y: number },
-  bbox: [number, number, number, number]
+  bbox: [number, number, number, number],
+  pad = 0.04
 ) {
   const [bx, by, bw, bh] = bbox;
-  return p.x >= bx && p.x <= bx + bw && p.y >= by && p.y <= by + bh;
+  return (
+    p.x >= bx - pad &&
+    p.x <= bx + bw + pad &&
+    p.y >= by - pad &&
+    p.y <= by + bh + pad
+  );
+}
+
+function detectionForConfirm(
+  dets: Detection[],
+  expected: string,
+  hovered: Detection | null
+): Detection {
+  if (hovered && normalizeUnlockClass(hovered.class_name) === expected) {
+    return { ...hovered, class_name: expected };
+  }
+  const any = dets.find(
+    (d) => normalizeUnlockClass(d.class_name) === expected
+  );
+  if (any) return { ...any, class_name: expected };
+  return {
+    id: `dwell-${expected}`,
+    class_name: expected,
+    confidence: 1,
+    bbox: hovered?.bbox ?? [0, 0, 0, 0],
+  };
 }
 
 interface Args {
   fingertip: Fingertip | null;
   detections: Detection[];
   expectedClass: string | null;
+  unlockProgress: number;
   enabled: boolean;
-  onConfirm: (det: Detection) => void;
+  onConfirm: (det: Detection) => boolean | void;
   dwellMs?: number;
-  cooldownMs?: number;
   graceMs?: number;
   minBoxArea?: number;
 }
@@ -55,12 +99,12 @@ export function useFingertipDwell({
   fingertip,
   detections,
   expectedClass,
+  unlockProgress,
   enabled,
   onConfirm,
   dwellMs = DWELL_MS_DEFAULT,
-  cooldownMs = RETRIGGER_LOCKOUT_MS,
   graceMs = DETECTION_GRACE_MS,
-  minBoxArea = 0.005,
+  minBoxArea = 0.003,
 }: Args): DwellState {
   const [state, setState] = useState<DwellState>(INITIAL);
 
@@ -70,19 +114,34 @@ export function useFingertipDwell({
   const enabledRef = useRef(false);
   const onConfirmRef = useRef(onConfirm);
 
-  // Dwell accumulator (class-locked, not id-locked, because backend regenerates
-  // detection ids each frame).
   const accumMsRef = useRef(0);
   const lockedClassRef = useRef<string | null>(null);
   const lastSeenAtRef = useRef(0);
   const lastTickAtRef = useRef(0);
-  const recentConfirmRef = useRef<Map<string, number>>(new Map());
+  const pendingStepRef = useRef<string | null>(null);
+  const pendingSinceRef = useRef(0);
+  const lastServerProgressRef = useRef(unlockProgress);
+  const unlockProgressRef = useRef(unlockProgress);
+  /** Step index (0=cup) we already sent confirm for — stops ring loop on same step. */
+  const confirmedThroughRef = useRef(0);
 
   fingertipRef.current = fingertip;
   detectionsRef.current = detections;
   expectedRef.current = expectedClass;
   enabledRef.current = enabled;
   onConfirmRef.current = onConfirm;
+
+  unlockProgressRef.current = unlockProgress;
+
+  useEffect(() => {
+    if (unlockProgress > lastServerProgressRef.current) {
+      lastServerProgressRef.current = unlockProgress;
+      confirmedThroughRef.current = unlockProgress;
+      pendingStepRef.current = null;
+      accumMsRef.current = 0;
+      lockedClassRef.current = null;
+    }
+  }, [unlockProgress]);
 
   useEffect(() => {
     let raf = 0;
@@ -119,17 +178,11 @@ export function useFingertipDwell({
         return;
       }
 
-      // Collect every detection under the fingertip, then pick the most
-      // relevant one:
-      //   1. If any of them matches the expected unlock class, prefer the
-      //      smallest such match (works when target is nested inside a
-      //      larger object like a laptop).
-      //   2. Otherwise pick the smallest hovered box overall — small boxes
-      //      are usually the more precise pointer target.
       let hovered: Detection | null = null;
       let hoveredArea = Number.POSITIVE_INFINITY;
       let expectedHit: Detection | null = null;
       let expectedArea = Number.POSITIVE_INFINITY;
+
       for (const d of dets) {
         const [, , w, h] = d.bbox;
         const area = w * h;
@@ -139,7 +192,11 @@ export function useFingertipDwell({
           hovered = d;
           hoveredArea = area;
         }
-        if (expected && d.class_name === expected && area < expectedArea) {
+        if (
+          expected &&
+          normalizeUnlockClass(d.class_name) === expected &&
+          area < expectedArea
+        ) {
           expectedHit = d;
           expectedArea = area;
         }
@@ -149,30 +206,49 @@ export function useFingertipDwell({
       }
 
       const matchedExpected =
-        !!hovered && !!expected && hovered.class_name === expected;
+        !!hovered &&
+        !!expected &&
+        normalizeUnlockClass(hovered.class_name) === expected;
 
-      // Per-class re-trigger lockout (prevents a single steady hand from
-      // re-confirming the same class after success).
-      const lockoutKey = expected ?? "";
-      const lastConfirmAt = recentConfirmRef.current.get(lockoutKey) ?? 0;
-      const inCooldown =
-        expected != null && Date.now() - lastConfirmAt < cooldownMs;
+      const expectedVisible = expected
+        ? dets.some((d) => normalizeUnlockClass(d.class_name) === expected)
+        : false;
 
-      if (inCooldown) {
-        resetDwell();
+      if (
+        pendingStepRef.current &&
+        now - pendingSinceRef.current > PENDING_ACK_MS
+      ) {
+        pendingStepRef.current = null;
+      }
+
+      const stepIndex = unlockProgressRef.current;
+      const stepAlreadyConfirmed = stepIndex < confirmedThroughRef.current;
+
+      // Step completed (optimistic or server) — idle until user moves to next target.
+      if (stepAlreadyConfirmed) {
         setState({
           hoveredId: hovered?.id ?? null,
-          hoveredClass: hovered?.class_name ?? null,
+          hoveredClass: expected,
           targetId: null,
           progress: 0,
-          status: hovered ? "hover" : "idle",
+          status: "idle",
+        });
+        return;
+      }
+
+      // Waiting for HTTP/WS ack — hold full ring, do not re-accumulate.
+      if (pendingStepRef.current === expected) {
+        setState({
+          hoveredId: hovered?.id ?? null,
+          hoveredClass: expected,
+          targetId: hovered?.id ?? null,
+          progress: 1,
+          status: "confirm",
         });
         return;
       }
 
       if (matchedExpected) {
-        // Lock onto expected class; reset accumulator only if we just switched
-        // expected class (e.g., user advanced one step).
         if (lockedClassRef.current !== expected) {
           lockedClassRef.current = expected;
           accumMsRef.current = 0;
@@ -180,49 +256,57 @@ export function useFingertipDwell({
         accumMsRef.current += dt;
         lastSeenAtRef.current = now;
       } else {
-        // Grace: keep accumulator alive for a short window so flickering
-        // detections / off-frame YOLO drops don't reset progress.
         const inGrace =
           lockedClassRef.current === expected &&
           expected != null &&
           accumMsRef.current > 0 &&
-          now - lastSeenAtRef.current < graceMs;
+          now - lastSeenAtRef.current < graceMs &&
+          expectedVisible;
         if (!inGrace) {
           resetDwell();
         }
-        // else: hold progress steady (don't add dt, don't reset)
       }
 
       const progress = Math.min(1, accumMsRef.current / dwellMs);
+      const readyToConfirm =
+        progress >= CONFIRM_PROGRESS &&
+        expected != null &&
+        lockedClassRef.current === expected &&
+        pendingStepRef.current !== expected &&
+        stepIndex >= confirmedThroughRef.current;
 
-      // Confirm: only fire when expected detection is actually visible.
-      if (progress >= 1 && matchedExpected && hovered) {
-        recentConfirmRef.current.set(lockoutKey, Date.now());
-        const det = hovered;
+      if (readyToConfirm) {
+        const det = detectionForConfirm(dets, expected, hovered);
+        pendingStepRef.current = expected;
+        pendingSinceRef.current = now;
+        confirmedThroughRef.current = stepIndex + 1;
         accumMsRef.current = 0;
         lockedClassRef.current = null;
+
         setState({
           hoveredId: det.id,
-          hoveredClass: det.class_name,
+          hoveredClass: expected,
           targetId: det.id,
           progress: 1,
           status: "confirm",
         });
+
         try {
-          onConfirmRef.current(det);
+          const ok = onConfirmRef.current(det);
+          if (ok === false) {
+            pendingStepRef.current = null;
+            confirmedThroughRef.current = stepIndex;
+          }
         } catch {
-          /* noop */
+          pendingStepRef.current = null;
+          confirmedThroughRef.current = stepIndex;
         }
         return;
       }
 
-      // Status selection
       let status: DwellStatus;
-      if (matchedExpected) {
+      if (matchedExpected || (lockedClassRef.current === expected && progress > 0)) {
         status = progress > 0 ? "dwell" : "hover";
-      } else if (lockedClassRef.current === expected && progress > 0) {
-        // In grace window — looks like dwelling even though detection blinked.
-        status = "dwell";
       } else if (hovered) {
         status = "wrong-target";
       } else {
@@ -242,7 +326,7 @@ export function useFingertipDwell({
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [dwellMs, cooldownMs, graceMs, minBoxArea]);
+  }, [dwellMs, graceMs, minBoxArea]);
 
   return state;
 }

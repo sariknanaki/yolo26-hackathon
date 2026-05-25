@@ -29,7 +29,16 @@
       "mode": "enterprise",
       "condition": {
         "type": "overlap_zone",
-        "classes": ["backpack", "bottle", "cup", "cell phone"]
+        "classes": [
+          "backpack",
+          "bottle",
+          "cup",
+          "cell phone",
+          "car",
+          "truck",
+          "bus",
+          "motorcycle"
+        ]
       }
     },
     {
